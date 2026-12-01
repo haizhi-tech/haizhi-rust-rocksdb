@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::{
-    db::{DBAccess, DB},
+    db::{DBAccess, DBWithThreadMode, ThreadMode, DB},
     ffi, Error, ReadOptions, WriteBatch,
 };
 use libc::{c_char, c_uchar, size_t};
@@ -84,6 +84,54 @@ pub struct DBRawIteratorWithThreadMode<'a, D: DBAccess> {
     _readopts: ReadOptions,
 
     db: PhantomData<&'a D>,
+}
+
+impl<'a, T: ThreadMode> DBRawIteratorWithThreadMode<'a, DBWithThreadMode<T>> {
+    /// Updates the iterator's range to `[lower, upper)` and seeks to `key`.
+    ///
+    /// Requires [`ReadOptions::set_dynamic_iterate_bounds`] before creation.
+    /// Updates copy into fixed buffers without reallocating or refreshing the
+    /// snapshot. Supported for this fork's non-tailing BlockBasedTable DB/CF
+    /// iterators. The bounds must be ordered by the CF comparator and `key` must
+    /// lie in the range; native prefix-seek restrictions still apply. Ordering is
+    /// not validated using Rust byte comparisons, since the comparator may differ.
+    ///
+    /// Both lengths and the configuration are checked before changing either
+    /// bound. On a validation error the previous range and position remain intact.
+    /// A native seek error is returned with the new range still installed. An
+    /// empty result is `Ok(())` with `valid() == false`.
+    ///
+    /// Later ordinary seeks and iteration use the latest bounds; they do not
+    /// restore the initial range. Existing key/value borrows cannot overlap this
+    /// exclusive update. Transactions are deliberately excluded from this API.
+    pub fn seek_with_bounds<K: AsRef<[u8]>, L: AsRef<[u8]>, U: AsRef<[u8]>>(
+        &mut self,
+        key: K,
+        lower: L,
+        upper: U,
+    ) -> Result<(), Error> {
+        let (key, lower, upper) = (key.as_ref(), lower.as_ref(), upper.as_ref());
+        self._readopts.update_dynamic_bounds(lower, upper)?;
+        self.seek(key);
+        self.status()
+    }
+
+    /// Updates the range and seeks backwards to the last key at or before `key`.
+    ///
+    /// Uses the same capacity, lifetime, error and compatibility contract as
+    /// [`Self::seek_with_bounds`]. The target must be in `[lower, upper)` under
+    /// the CF comparator. Subsequent `prev()` calls stop at the current lower bound.
+    pub fn seek_for_prev_with_bounds<K: AsRef<[u8]>, L: AsRef<[u8]>, U: AsRef<[u8]>>(
+        &mut self,
+        key: K,
+        lower: L,
+        upper: U,
+    ) -> Result<(), Error> {
+        let (key, lower, upper) = (key.as_ref(), lower.as_ref(), upper.as_ref());
+        self._readopts.update_dynamic_bounds(lower, upper)?;
+        self.seek_for_prev(key);
+        self.status()
+    }
 }
 
 impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {

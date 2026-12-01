@@ -290,6 +290,9 @@ pub struct ReadOptions {
     pub(crate) inner: *mut ffi::rocksdb_readoptions_t,
     iterate_upper_bound: Option<Vec<u8>>,
     iterate_lower_bound: Option<Vec<u8>>,
+    // In dynamic mode the Vec lengths cover initialized storage; the C Slices
+    // independently track each bound's effective length.
+    dynamic_bound_capacity: Option<usize>,
 }
 
 /// Configuration of cuckoo-based storage.
@@ -3375,6 +3378,99 @@ impl ReadOptions {
         }
     }
 
+    /// Enables fixed-capacity dynamic bounds for raw DB/column-family iterators.
+    ///
+    /// Call this before creating the iterator. Each bound may contain at most
+    /// `max_bound_len` bytes. The buffers remain allocated until the iterator is
+    /// dropped; subsequent updates can change their contents and effective lengths,
+    /// but never their addresses or capacities. Initial bounds are `[lower, upper)`.
+    ///
+    /// This is an extension supported by this fork's ordinary, non-tailing
+    /// BlockBasedTable iterators, not a general upstream dynamic-bounds contract.
+    /// Bounds and seek targets must respect the column family's comparator and
+    /// prefix-seek rules. Empty bytes are a key, not an unbounded endpoint.
+    /// Setting static bounds afterwards disables dynamic updates. Tailing iterators
+    /// are unsupported, including when tailing is enabled after this call.
+    ///
+    /// Returns an error without changing the options if either bound is too long
+    /// or tailing is enabled.
+    pub fn set_dynamic_iterate_bounds<L: AsRef<[u8]>, U: AsRef<[u8]>>(
+        &mut self,
+        max_bound_len: usize,
+        lower: L,
+        upper: U,
+    ) -> Result<(), Error> {
+        let (lower, upper) = (lower.as_ref(), upper.as_ref());
+        self.check_dynamic_bounds(max_bound_len, lower, upper)?;
+        // Allocate both buffers before replacing any existing bound. ReadOptions
+        // cannot be mutated through the public API once owned by an iterator.
+        let mut lower_buffer = vec![0; max_bound_len];
+        let mut upper_buffer = vec![0; max_bound_len];
+        lower_buffer[..lower.len()].copy_from_slice(lower);
+        upper_buffer[..upper.len()].copy_from_slice(upper);
+        self.iterate_lower_bound = Some(lower_buffer);
+        self.iterate_upper_bound = Some(upper_buffer);
+        self.dynamic_bound_capacity = Some(max_bound_len);
+        self.install_dynamic_bounds(lower.len(), upper.len());
+        Ok(())
+    }
+
+    fn check_dynamic_bounds(
+        &self,
+        capacity: usize,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> Result<(), Error> {
+        if unsafe { ffi::rocksdb_readoptions_get_tailing(self.inner) } != 0 {
+            return Err(Error::new(
+                "dynamic bounds do not support tailing iterators".into(),
+            ));
+        }
+        if lower.len() > capacity || upper.len() > capacity {
+            return Err(Error::new(format!(
+                "dynamic bound exceeds capacity {} (lower: {}, upper: {})",
+                capacity,
+                lower.len(),
+                upper.len()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_dynamic_bounds(
+        &mut self,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> Result<(), Error> {
+        let capacity = self.dynamic_bound_capacity.ok_or_else(|| {
+            Error::new("dynamic bounds were not enabled before iterator creation".into())
+        })?;
+        self.check_dynamic_bounds(capacity, lower, upper)?;
+        // Only overwrite initialized bytes. In particular, do not use the static
+        // setters: those replace the Vec and free memory still borrowed by native.
+        self.iterate_lower_bound.as_mut().unwrap()[..lower.len()].copy_from_slice(lower);
+        self.iterate_upper_bound.as_mut().unwrap()[..upper.len()].copy_from_slice(upper);
+        self.install_dynamic_bounds(lower.len(), upper.len());
+        Ok(())
+    }
+
+    fn install_dynamic_bounds(&mut self, lower_len: usize, upper_len: usize) {
+        // The C wrapper owns stable Slice objects. Its setters only change their
+        // data/size; the byte buffers remain owned by these ReadOptions.
+        unsafe {
+            ffi::rocksdb_readoptions_set_iterate_lower_bound(
+                self.inner,
+                self.iterate_lower_bound.as_ref().unwrap().as_ptr() as *const c_char,
+                lower_len,
+            );
+            ffi::rocksdb_readoptions_set_iterate_upper_bound(
+                self.inner,
+                self.iterate_upper_bound.as_ref().unwrap().as_ptr() as *const c_char,
+                upper_len,
+            );
+        }
+    }
+
     /// Sets the lower bound for an iterator.
     pub fn set_iterate_lower_bound<K: Into<Vec<u8>>>(&mut self, key: K) {
         self.set_lower_bound_impl(Some(key.into()));
@@ -3428,6 +3524,7 @@ impl ReadOptions {
     }
 
     fn set_lower_bound_impl(&mut self, bound: Option<Vec<u8>>) {
+        self.dynamic_bound_capacity = None;
         let (ptr, len) = if let Some(ref bound) = bound {
             (bound.as_ptr() as *const c_char, bound.len())
         } else if self.iterate_lower_bound.is_some() {
@@ -3442,6 +3539,7 @@ impl ReadOptions {
     }
 
     fn set_upper_bound_impl(&mut self, bound: Option<Vec<u8>>) {
+        self.dynamic_bound_capacity = None;
         let (ptr, len) = if let Some(ref bound) = bound {
             (bound.as_ptr() as *const c_char, bound.len())
         } else if self.iterate_upper_bound.is_some() {
@@ -3597,6 +3695,7 @@ impl Default for ReadOptions {
                 inner: ffi::rocksdb_readoptions_create(),
                 iterate_upper_bound: None,
                 iterate_lower_bound: None,
+                dynamic_bound_capacity: None,
             }
         }
     }
@@ -4035,6 +4134,69 @@ impl Drop for DBPath {
 #[cfg(test)]
 mod tests {
     use crate::{MemtableFactory, Options};
+
+    #[test]
+    fn dynamic_bounds_propagate_native_seek_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = crate::BlockBasedOptions::default();
+        table.disable_cache();
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        options.set_block_based_table_factory(&table);
+        let db = crate::DB::open(&options, dir.path().join("db")).unwrap();
+        db.put(b"a", b"value").unwrap();
+        db.flush().unwrap();
+        let mut read = crate::ReadOptions::default();
+        read.set_dynamic_iterate_bounds(2, b"a", b"z").unwrap();
+        read.set_read_tier(super::ReadTier::BlockCache);
+        let mut iter = db.raw_iterator_opt(read);
+        let error = iter.seek_with_bounds(b"a", b"a", b"b").unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Incomplete);
+        assert!(iter.status().is_err());
+        assert!(!iter.valid());
+        assert!(iter.seek_for_prev_with_bounds(b"a", b"a", b"b").is_err());
+    }
+
+    #[test]
+    fn dynamic_bound_buffers_stay_allocated() {
+        let mut read = crate::ReadOptions::default();
+        read.set_dynamic_iterate_bounds(32, b"a", b"zzzz").unwrap();
+        let addresses = (
+            read.iterate_lower_bound.as_ref().unwrap().as_ptr(),
+            read.iterate_upper_bound.as_ref().unwrap().as_ptr(),
+            read.inner,
+        );
+        for i in 0..1000 {
+            let lower = vec![b'a'; i % 32];
+            let upper = vec![b'z'; 32 - i % 32];
+            read.update_dynamic_bounds(&lower, &upper).unwrap();
+            assert_eq!(
+                addresses,
+                (
+                    read.iterate_lower_bound.as_ref().unwrap().as_ptr(),
+                    read.iterate_upper_bound.as_ref().unwrap().as_ptr(),
+                    read.inner,
+                )
+            );
+            assert_eq!(
+                &read.iterate_lower_bound.as_ref().unwrap()[..lower.len()],
+                lower
+            );
+            assert_eq!(
+                &read.iterate_upper_bound.as_ref().unwrap()[..upper.len()],
+                upper
+            );
+        }
+        let old_lower = read.iterate_lower_bound.clone();
+        let old_upper = read.iterate_upper_bound.clone();
+        assert!(read.update_dynamic_bounds(b"b", &[b'z'; 33]).is_err());
+        assert!(read.set_dynamic_iterate_bounds(1, b"a", b"zz").is_err());
+        assert_eq!(read.iterate_lower_bound, old_lower);
+        assert_eq!(read.iterate_upper_bound, old_upper);
+        assert_eq!(read.inner, addresses.2);
+        read.set_iterate_range(..);
+        assert!(read.update_dynamic_bounds(b"a", b"z").is_err());
+    }
 
     #[test]
     fn test_enable_statistics() {
