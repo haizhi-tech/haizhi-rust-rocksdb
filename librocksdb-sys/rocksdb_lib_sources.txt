@@ -100,6 +100,7 @@ db/write_thread.cc
 env/composite_env.cc
 env/env.cc
 env/env_chroot.cc
+env/env_encryption_aes.cc
 env/env_encryption.cc
 env/env_posix.cc
 env/file_system.cc

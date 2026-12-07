@@ -19,6 +19,7 @@ pub struct Env(pub(crate) Arc<EnvWrapper>);
 
 pub(crate) struct EnvWrapper {
     pub(crate) inner: *mut ffi::rocksdb_env_t,
+    pub(crate) encrypted: bool,
 }
 
 impl Drop for EnvWrapper {
@@ -30,13 +31,78 @@ impl Drop for EnvWrapper {
 }
 
 impl Env {
+    /// Creates an AES-256-CTR encrypted environment with authenticated file headers.
+    /// SST files use `.sst.enc` physical names. Pass logical `.sst` paths to RocksDB.
+    /// The 32-byte key is copied by the native provider. File contents are not authenticated.
+    /// Buffered IO is required; mmap, direct IO and WAL recycling are unsupported.
+    #[cfg(feature = "encryption")]
+    pub fn encrypted(key: &[u8; 32]) -> Result<Self, Error> {
+        let env = unsafe {
+            ffi_try!(ffi::rocksdb_create_aes256_encrypted_env(
+                key.as_ptr().cast(),
+                key.len(),
+            ))
+        };
+        if env.is_null() {
+            return Err(Error::new("Could not create encrypted Env".to_owned()));
+        }
+        Ok(Self(Arc::new(EnvWrapper {
+            inner: env,
+            encrypted: true,
+        })))
+    }
+
+    /// Reads a deployment key: exactly 64 hexadecimal digits, optionally followed
+    /// by LF or CRLF. The key is never included in errors or serialized options.
+    #[cfg(feature = "encryption")]
+    pub fn encrypted_from_file(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
+        use std::io::Read;
+        use zeroize::Zeroizing;
+        let file = std::fs::File::open(path)
+            .map_err(|e| Error::new(format!("Cannot open encryption key file: {e}")))?;
+        let mut text = Zeroizing::new(Vec::new());
+        file.take(67)
+            .read_to_end(&mut text)
+            .map_err(|e| Error::new(format!("Cannot read encryption key file: {e}")))?;
+        let digits = text
+            .strip_suffix(b"\r\n")
+            .or_else(|| text.strip_suffix(b"\n"))
+            .unwrap_or(&text);
+        if digits.len() != 64 {
+            return Err(Error::new(
+                "Encryption key file must contain 64 hex digits".to_owned(),
+            ));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        for (i, pair) in digits.chunks_exact(2).enumerate() {
+            let decode = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            key[i] = match (decode(pair[0]), decode(pair[1])) {
+                (Some(a), Some(b)) => (a << 4) | b,
+                _ => {
+                    return Err(Error::new(
+                        "Encryption key file contains non-hex digits".to_owned(),
+                    ))
+                }
+            };
+        }
+        Self::encrypted(&key)
+    }
+
     /// Returns default env
     pub fn new() -> Result<Self, Error> {
         let env = unsafe { ffi::rocksdb_create_default_env() };
         if env.is_null() {
             Err(Error::new("Could not create mem env".to_owned()))
         } else {
-            Ok(Self(Arc::new(EnvWrapper { inner: env })))
+            Ok(Self(Arc::new(EnvWrapper {
+                inner: env,
+                encrypted: false,
+            })))
         }
     }
 
@@ -47,7 +113,10 @@ impl Env {
         if env.is_null() {
             Err(Error::new("Could not create mem env".to_owned()))
         } else {
-            Ok(Self(Arc::new(EnvWrapper { inner: env })))
+            Ok(Self(Arc::new(EnvWrapper {
+                inner: env,
+                encrypted: false,
+            })))
         }
     }
 

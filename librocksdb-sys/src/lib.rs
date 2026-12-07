@@ -18,6 +18,8 @@
 #![allow(non_upper_case_globals)]
 
 // Ensure the libraries are linked in, despite it not being used directly
+#[cfg(feature = "encryption")]
+extern crate openssl_sys;
 #[cfg(feature = "bzip2")]
 extern crate bzip2_sys;
 #[cfg(feature = "zlib")]

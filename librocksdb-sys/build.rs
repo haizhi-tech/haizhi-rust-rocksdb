@@ -50,6 +50,14 @@ fn build_rocksdb() {
 
     let mut config = cc::Build::new();
     config.include("rocksdb/include/");
+    if cfg!(feature = "encryption") {
+        config.define("ROCKSDB_HAIZHI_ENCRYPTION", "1");
+        if let Some(paths) = env::var_os("DEP_OPENSSL_INCLUDE") {
+            for path in env::split_paths(&paths) {
+                config.include(path);
+            }
+        }
+    }
     config.include("rocksdb/");
     config.include("rocksdb/third-party/gtest-1.8.1/fused-src/");
 

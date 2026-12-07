@@ -21,6 +21,7 @@ exclude = [
 members = ["librocksdb-sys"]
 
 [features]
+encryption = ["haizhi-librocksdb-sys/encryption", "dep:zeroize"]
 default = ["snappy", "lz4", "zstd", "zlib", "bzip2", "serde1"]
 jemalloc = ["haizhi-librocksdb-sys/jemalloc"]
 io-uring = ["haizhi-librocksdb-sys/io-uring"]
@@ -35,6 +36,7 @@ multi-threaded-cf = []
 serde1 = ["serde"]
 
 [dependencies]
+zeroize = { version = "1.8", optional = true }
 libc = "0.2"
 haizhi-librocksdb-sys = { path = "librocksdb-sys", version = "0.2.11+8.1.1" }
 serde = { version = "1", features = [ "derive" ], optional = true }

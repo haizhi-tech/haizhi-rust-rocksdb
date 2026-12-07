@@ -836,6 +836,13 @@ impl<T: ThreadMode> DBWithThreadMode<T> {
 
 /// Common methods of `DBWithThreadMode` and `OptimisticTransactionDB`.
 impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
+    /// Whether the database uses the Haizhi AES encrypted environment.
+    pub fn is_encrypted(&self) -> bool {
+        self._outlive
+            .iter()
+            .any(|o| o.env.as_ref().map_or(false, |e| e.0.encrypted))
+    }
+
     pub(crate) fn new(inner: D, cfs: T, path: PathBuf, outlive: Vec<OptionsMustOutliveDB>) -> Self {
         Self {
             inner,

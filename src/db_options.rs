@@ -159,7 +159,7 @@ impl Cache {
 
 #[derive(Default)]
 pub(crate) struct OptionsMustOutliveDB {
-    env: Option<Env>,
+    pub(crate) env: Option<Env>,
     row_cache: Option<Cache>,
     block_based: Option<BlockBasedOptionsMustOutliveDB>,
 }
@@ -846,6 +846,14 @@ impl SstFileManager {
 }
 
 impl Options {
+    /// Whether this Options uses the Haizhi AES encrypted environment.
+    pub fn is_encrypted(&self) -> bool {
+        self.outlive
+            .env
+            .as_ref()
+            .map_or(false, |env| env.0.encrypted)
+    }
+
     /// Constructs the DBOptions and ColumnFamilyDescriptors by loading the
     /// latest RocksDB options file stored in the specified rocksdb database.
     pub fn load_latest<P: AsRef<Path>>(
